@@ -26,6 +26,7 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -165,6 +166,12 @@ func main() {
 			ByObject: map[client.Object]cache.ByObject{
 				// The controllers and webhooks read every Pod in the cluster from the cache; keep only what they read.
 				&corev1.Pod{}: {Transform: controller.StripPodForReadiness},
+				// Only the cluster autoscaler status ConfigMap is read (for Spot capacity detection), so scope the
+				// ConfigMap informer to it rather than caching every ConfigMap in the cluster.
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{controller.ClusterAutoscalerStatusNamespace: {}},
+					Field:      fields.OneTermEqualSelector("metadata.name", controller.ClusterAutoscalerStatusName),
+				},
 			},
 		},
 		Metrics:                metricsServerOptions,
