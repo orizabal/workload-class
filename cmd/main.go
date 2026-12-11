@@ -163,7 +163,7 @@ func main() {
 		Cache: cache.Options{
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
-				// The WorkloadClass controller watches every Pod in the cluster; keep only what it reads.
+				// The controllers and webhooks read every Pod in the cluster from the cache; keep only what they read.
 				&corev1.Pod{}: {Transform: controller.StripPodForReadiness},
 			},
 		},
@@ -200,6 +200,10 @@ func main() {
 	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
 		if err := webhookv1alpha1.SetupWorkloadClassGuardrailWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "WorkloadClassGuardrail")
+			os.Exit(1)
+		}
+		if err := webhookv1alpha1.SetupPodWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
 			os.Exit(1)
 		}
 	}

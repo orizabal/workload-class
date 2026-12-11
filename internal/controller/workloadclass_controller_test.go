@@ -2091,8 +2091,23 @@ func TestStripPodForReadiness(t *testing.T) {
 	pod.UID = "pod-uid"
 	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web-rs", UID: "rs-uid", Controller: &controller}}
 	pod.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kubectl"}}
-	pod.Spec = corev1.PodSpec{TerminationGracePeriodSeconds: &grace, NodeName: "node-1", Containers: []corev1.Container{{Name: "app", Image: "busybox"}}}
-	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &now, PodIP: "10.0.0.1"}
+	pod.Spec = corev1.PodSpec{
+		TerminationGracePeriodSeconds: &grace,
+		NodeName:                      "node-1",
+		NodeSelector:                  map[string]string{"cloud.google.com/gke-spot": "true"},
+		Tolerations:                   []corev1.Toleration{{Key: "cloud.google.com/gke-spot", Operator: corev1.TolerationOpExists}},
+		Affinity: &corev1.Affinity{
+			NodeAffinity:    &corev1.NodeAffinity{},
+			PodAntiAffinity: &corev1.PodAntiAffinity{},
+		},
+		Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+	}
+	pod.Status = corev1.PodStatus{
+		Phase:      corev1.PodRunning,
+		StartTime:  &now,
+		Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+		PodIP:      "10.0.0.1",
+	}
 
 	obj, err := StripPodForReadiness(pod)
 	if err != nil {
@@ -2106,10 +2121,12 @@ func TestStripPodForReadiness(t *testing.T) {
 		got.Spec.TerminationGracePeriodSeconds == nil || *got.Spec.TerminationGracePeriodSeconds != grace {
 		t.Fatal("cache must retain workload identity and termination grace period")
 	}
-	if got.ManagedFields != nil || got.Spec.NodeName != "" || got.Spec.Containers != nil || got.Status.PodIP != "" {
+	if got.ManagedFields != nil || got.Spec.Containers != nil || got.Spec.Affinity.PodAntiAffinity != nil || got.Status.PodIP != "" {
 		t.Errorf("StripPodForReadiness() kept fields that the controller does not read: %+v", got)
 	}
-	if got.Labels["app"] != "nginx" || got.Status.Phase != corev1.PodRunning || got.Status.StartTime == nil {
+	if got.Labels["app"] != "nginx" || got.Status.Phase != corev1.PodRunning || got.Status.StartTime == nil ||
+		got.Spec.NodeName != "node-1" || len(got.Spec.NodeSelector) != 1 || len(got.Spec.Tolerations) != 1 ||
+		got.Spec.Affinity == nil || got.Spec.Affinity.NodeAffinity == nil || len(got.Status.Conditions) != 1 {
 		t.Errorf("StripPodForReadiness() dropped fields that the controller reads: %+v", got)
 	}
 

@@ -791,17 +791,28 @@ func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// StripPodForReadiness is a cache transform that drops the parts of a Pod that the WorkloadClass controller does not
+// StripPodForReadiness is a cache transform that drops the parts of a Pod that the controllers and webhooks do not
 // read, to bound the memory used by the cluster-wide Pod informer. It keeps the metadata (minus managed fields),
-// the termination grace period for workload disruption budgets, Status.Phase, and Status.StartTime.
+// the termination grace period for workload disruption budgets, Status.Phase and Status.StartTime for maintenance
+// readiness, and the node name, node selector, tolerations, node affinity, and Status.Conditions for Spot placement.
 func StripPodForReadiness(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return obj, nil
 	}
 	pod.ManagedFields = nil
-	pod.Spec = corev1.PodSpec{TerminationGracePeriodSeconds: pod.Spec.TerminationGracePeriodSeconds}
-	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase, StartTime: pod.Status.StartTime}
+	var affinity *corev1.Affinity
+	if pod.Spec.Affinity != nil && pod.Spec.Affinity.NodeAffinity != nil {
+		affinity = &corev1.Affinity{NodeAffinity: pod.Spec.Affinity.NodeAffinity}
+	}
+	pod.Spec = corev1.PodSpec{
+		TerminationGracePeriodSeconds: pod.Spec.TerminationGracePeriodSeconds,
+		NodeName:                      pod.Spec.NodeName,
+		NodeSelector:                  pod.Spec.NodeSelector,
+		Tolerations:                   pod.Spec.Tolerations,
+		Affinity:                      affinity,
+	}
+	pod.Status = corev1.PodStatus{Phase: pod.Status.Phase, StartTime: pod.Status.StartTime, Conditions: pod.Status.Conditions}
 	return pod, nil
 }
 
