@@ -27,7 +27,6 @@ import (
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -76,6 +75,10 @@ type WorkloadClassReconciler struct {
 	// Clock is used to evaluate disruption windows and Pod run and termination durations.
 	// If nil, the real clock is used.
 	Clock clock.PassiveClock
+
+	// APIReader reads the latest WorkloadClass, bypassing the informer cache, when a status update conflicts (e.g.
+	// mgr.GetAPIReader()). If nil, the cached client is used.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=workloads.x-k8s.io,resources=workloadclasses,verbs=get;list;watch
@@ -114,9 +117,6 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	cond := validatedCondition(wc, guardrails.Items)
 	overlap := podSelectorOverlapCondition(wc, overlapping)
 
-	// base is the WorkloadClass as read, so that the status patch below contains only the changed fields.
-	base := wc.DeepCopy()
-
 	readiness, readinessErr := r.calculateReadiness(ctx, wc, cond)
 	if readinessErr != nil {
 		log.Error(readinessErr, "Failed to calculate maintenance readiness")
@@ -127,23 +127,90 @@ func (r *WorkloadClassReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
-	meta.SetStatusCondition(&wc.Status.Conditions, cond)
-	meta.SetStatusCondition(&wc.Status.Conditions, overlap)
-	meta.SetStatusCondition(&wc.Status.Conditions, readiness.condition(wc.Generation))
-	wc.Status.MaintenanceReadiness = readiness.readiness
-
-	if !equality.Semantic.DeepEqual(&base.Status, &wc.Status) {
-		log.Info("Updating WorkloadClass status",
-			"validated", cond.Reason, "podSelectorOverlap", overlap.Status, "maintenanceReadiness", readiness.readiness, "maintenanceAllowed", readiness.reason)
-		if err := r.Status().Patch(ctx, wc, client.MergeFrom(base)); err != nil {
-			return ctrl.Result{}, err
+	// updateStatus refreshes wc to the latest WorkloadClass, so save the generation that was validated and the
+	// LastPodTerminationTime that calculateReadiness recorded.
+	generation := wc.Generation
+	lastPodTermination := wc.Status.LastPodTerminationTime
+	stale, err := r.updateStatus(ctx, wc, guardrails.Items, func(status *workloadsv1alpha1.WorkloadClassStatus) bool {
+		changed := false
+		if status.MaintenanceReadiness != readiness.readiness {
+			status.MaintenanceReadiness = readiness.readiness
+			changed = true
 		}
+		if lastPodTermination != nil &&
+			(status.LastPodTerminationTime == nil || lastPodTermination.After(status.LastPodTerminationTime.Time)) {
+			status.LastPodTerminationTime = lastPodTermination.DeepCopy()
+			changed = true
+		}
+		return changed
+	}, cond, overlap, readiness.condition(generation))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stale {
+		log.V(1).Info("WorkloadClass spec changed concurrently, skipping stale status update", "generation", generation, "latestGeneration", wc.Generation)
 	}
 
 	if readinessErr != nil {
 		return ctrl.Result{}, readinessErr
 	}
 	return ctrl.Result{RequeueAfter: readiness.requeueAfter}, nil
+}
+
+// updateStatus writes the status that the WorkloadClass controller owns: the fields set by mutateStatus, the given
+// conditions, and the PlacementPluginAttached and PlacementValidated conditions. mutateStatus returns true if it
+// changed the status.
+//
+// The status is applied to the latest WorkloadClass and written with Status().Update, retrying on conflicts, so
+// that conditions written concurrently by placement plugin controllers (PlacementPluginAttached, InFallback) are kept
+// and PlacementValidated is computed from the latest PlacementPluginAttached. Nothing is written if the status does
+// not change. If the spec of the WorkloadClass changed since wc was read, nothing is written and stale is true, since the
+// status would describe an old generation; the spec change requeues the WorkloadClass.
+func (r *WorkloadClassReconciler) updateStatus(
+	ctx context.Context,
+	wc *workloadsv1alpha1.WorkloadClass,
+	guardrails []workloadsv1alpha1.WorkloadClassGuardrail,
+	mutateStatus func(status *workloadsv1alpha1.WorkloadClassStatus) bool,
+	conds ...metav1.Condition,
+) (stale bool, err error) {
+	generation := wc.Generation
+	err = utils.UpdateWorkloadClassStatus(ctx, r.Client, r.APIReader, wc, func(latest *workloadsv1alpha1.WorkloadClass) bool {
+		stale = latest.Generation != generation
+		if stale {
+			return false
+		}
+		changed := mutateStatus != nil && mutateStatus(&latest.Status)
+		for _, c := range conds {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, c) || changed
+		}
+		pluginCond := placementPluginCondition(latest)
+		if pluginCond != nil {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, *pluginCond) || changed
+		} else {
+			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached) || changed
+		}
+		placementCond := placementValidatedCondition(ctx, latest, guardrails, pluginCond)
+		if placementCond != nil {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, *placementCond) || changed
+		} else {
+			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementValidated) || changed
+		}
+		if changed {
+			kv := []any{}
+			for _, c := range conds {
+				kv = append(kv, c.Type, c.Reason)
+			}
+			for _, c := range []*metav1.Condition{pluginCond, placementCond} {
+				if c != nil {
+					kv = append(kv, c.Type, c.Reason)
+				}
+			}
+			kv = append(kv, "maintenanceReadiness", latest.Status.MaintenanceReadiness)
+			logf.FromContext(ctx).Info("Updating WorkloadClass status", kv...)
+		}
+		return changed
+	})
+	return stale, err
 }
 
 // validatedCondition builds the Validated condition for the WorkloadClass.
@@ -692,8 +759,13 @@ func (r *WorkloadClassReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(
 			&workloadsv1alpha1.WorkloadClass{},
-			// Re-calculate maintenance readiness when a disruption is recorded, which can end an Overdue state.
-			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, lastDisruptionTimeChangedPredicate())),
+			// Re-calculate maintenance readiness when a disruption is recorded, which can end an Overdue state, and
+			// re-validate placement when the placement plugin controller attaches the infrastructure profile.
+			builder.WithPredicates(predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				lastDisruptionTimeChangedPredicate(),
+				placementPluginAttachedChangedPredicate(),
+			)),
 		).
 		// Re-validate all WorkloadClasses when a guardrail spec changes, is created, or is deleted.
 		Watches(
@@ -766,6 +838,28 @@ func podReadinessPredicate() predicate.Funcs {
 				!podStartTime(oldPod).Equal(podStartTime(newPod)) ||
 				oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
 				isPodTerminal(oldPod) != isPodTerminal(newPod)
+		},
+	}
+}
+
+// placementPluginAttachedChangedPredicate passes WorkloadClass updates that change the status, reason, message, or
+// observed generation of the PlacementPluginAttached condition, which the placement plugin controller sets.
+// Creation, deletion, and generic events pass through.
+func placementPluginAttachedChangedPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldWC, okOld := e.ObjectOld.(*workloadsv1alpha1.WorkloadClass)
+			newWC, okNew := e.ObjectNew.(*workloadsv1alpha1.WorkloadClass)
+			if !okOld || !okNew {
+				return false
+			}
+			oldCond := meta.FindStatusCondition(oldWC.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached)
+			newCond := meta.FindStatusCondition(newWC.Status.Conditions, workloadsv1alpha1.ConditionTypePlacementPluginAttached)
+			if oldCond == nil || newCond == nil {
+				return (oldCond == nil) != (newCond == nil)
+			}
+			return oldCond.Status != newCond.Status || oldCond.Reason != newCond.Reason ||
+				oldCond.Message != newCond.Message || oldCond.ObservedGeneration != newCond.ObservedGeneration
 		},
 	}
 }
